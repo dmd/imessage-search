@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import AppKit
 
 enum DateFilter: String, CaseIterable {
     case all = "All"
@@ -28,10 +29,59 @@ enum DateFilter: String, CaseIterable {
     }
 }
 
+/// Which chat.db the app is searching.
+enum DatabaseSource: Equatable {
+    case live
+    case backup(URL)   // path to a chat.db file
+
+    static var liveDBURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Messages/chat.db")
+    }
+
+    var dbURL: URL {
+        switch self {
+        case .live: return Self.liveDBURL
+        case .backup(let url): return url
+        }
+    }
+
+    var isLive: Bool { self == .live }
+
+    /// Short human-readable label (the backup's folder name)
+    var label: String {
+        switch self {
+        case .live: return "Live Messages"
+        case .backup(let url): return url.deletingLastPathComponent().lastPathComponent
+        }
+    }
+
+    /// Accepts a chat.db file, a backup folder containing chat.db,
+    /// or a folder containing a copied "Messages" folder.
+    static func resolve(_ picked: URL) -> URL? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: picked.path, isDirectory: &isDir) else { return nil }
+        if !isDir.boolValue { return picked }
+        for candidate in [picked.appendingPathComponent("chat.db"),
+                          picked.appendingPathComponent("Messages/chat.db")] {
+            if fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return nil
+    }
+}
+
 @Observable
 final class AppState {
     // Load state
     var loadState: AppLoadState = .loading(status: "Starting up...")
+    var source: DatabaseSource = .live
+    private var loadGeneration = 0
+    private var didInitialLoad = false
+
+    // Backup
+    let backup = BackupController()
+    var showBackupSheet = false
 
     // Search parameters
     var searchQuery = ""
@@ -58,36 +108,103 @@ final class AppState {
     // Stats
     var statsLine = ""
 
-    func load() {
-        Task.detached { [self] in
-            await MainActor.run { self.loadState = .loading(status: "Loading contacts...") }
+    /// Called on window appear; only loads once.
+    func initialLoad() {
+        guard !didInitialLoad else { return }
+        didInitialLoad = true
+        load(source: .live)
+    }
 
+    /// Show an open panel to pick a backed-up chat.db (or the backup folder).
+    func openDatabasePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Messages Database"
+        panel.message = "Choose a backed-up chat.db file, or the backup folder that contains it."
+        panel.prompt = "Open"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if let last = UserDefaults.standard.string(forKey: "lastOpenedBackupDir") {
+            panel.directoryURL = URL(fileURLWithPath: last)
+        } else {
+            panel.directoryURL = URL(fileURLWithPath: "/Volumes")
+        }
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+        openDatabase(at: picked)
+    }
+
+    func openDatabase(at picked: URL) {
+        guard let dbURL = DatabaseSource.resolve(picked) else {
+            let alert = NSAlert()
+            alert.messageText = "No chat.db found"
+            alert.informativeText = "\(picked.path) doesn't contain a chat.db file. Choose a chat.db file or a backup folder made with Back Up Messages."
+            alert.runModal()
+            return
+        }
+        UserDefaults.standard.set(dbURL.deletingLastPathComponent().deletingLastPathComponent().path,
+                                  forKey: "lastOpenedBackupDir")
+        load(source: dbURL.standardizedFileURL == DatabaseSource.liveDBURL.standardizedFileURL
+             ? .live : .backup(dbURL))
+    }
+
+    func useLiveMessages() {
+        load(source: .live)
+    }
+
+    func load(source: DatabaseSource) {
+        self.source = source
+        loadGeneration += 1
+        let generation = loadGeneration
+        store = nil
+        engine = nil
+        clearResults()
+        loadState = .loading(status: "Loading contacts...")
+
+        Task.detached { [self] in
             let contacts = ContactResolver()
 
-            await MainActor.run { self.loadState = .loading(status: "Indexing messages...") }
+            await MainActor.run {
+                guard generation == self.loadGeneration else { return }
+                self.loadState = .loading(status: source.isLive
+                    ? "Indexing messages..."
+                    : "Indexing \(source.label)...")
+            }
 
-            let dbPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Messages/chat.db").path
+            let dbPath = source.dbURL.path
 
-            let canRead = FileManager.default.isReadableFile(atPath: dbPath)
-            if !canRead {
-                await MainActor.run { self.loadState = .permissionDenied }
+            if !FileManager.default.isReadableFile(atPath: dbPath) {
+                await MainActor.run {
+                    guard generation == self.loadGeneration else { return }
+                    self.loadState = source.isLive
+                        ? .permissionDenied
+                        : .error("Can't read \(dbPath). Make sure the drive is connected and the app has access to it.")
+                }
                 return
             }
 
             do {
-                let store = try MessageStore(chatDBPath: dbPath, contacts: contacts)
+                let store = try MessageStore(
+                    chatDBPath: dbPath,
+                    contacts: contacts,
+                    attachmentsBase: source.isLive ? nil : source.dbURL.deletingLastPathComponent()
+                )
 
                 await MainActor.run {
+                    guard generation == self.loadGeneration else { return }
                     self.store = store
                     self.engine = SearchEngine(store: store)
-                    self.statsLine = "\(store.messageCount.formatted()) messages | \(store.totalContacts.formatted()) contacts | \(store.dateFrom ?? "?") to \(store.dateTo ?? "?")"
+                    let prefix = source.isLive ? "" : "\(source.label) | "
+                    self.statsLine = "\(prefix)\(store.messageCount.formatted()) messages | \(store.totalContacts.formatted()) contacts | \(store.dateFrom ?? "?") to \(store.dateTo ?? "?")"
                     self.loadState = .ready
+                    if !self.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                        self.performSearch()
+                    }
                 }
             } catch {
                 await MainActor.run {
+                    guard generation == self.loadGeneration else { return }
                     let msg = error.localizedDescription
-                    if msg.contains("unable to open") || msg.contains("not authorized") {
+                    if source.isLive && (msg.contains("unable to open") || msg.contains("not authorized")) {
                         self.loadState = .permissionDenied
                     } else {
                         self.loadState = .error(msg)
@@ -95,6 +212,15 @@ final class AppState {
                 }
             }
         }
+    }
+
+    func clearResults() {
+        chatMatches = []
+        selectedChat = nil
+        matchesInChat = []
+        selectedMatch = nil
+        conversationMessages = []
+        totalMatchCount = 0
     }
 
     /// Run search: populates chatMatches (left column), clears middle/right
@@ -154,6 +280,7 @@ final class AppState {
             }.sorted { $0.matchCount > $1.matchCount }
 
             await MainActor.run { [self] in
+                guard self.store === engine.store else { return }  // source changed mid-search
                 self.chatMatches = matches
                 self.totalMatchCount = allMessages.count
                 self.searchTime = elapsed
@@ -194,6 +321,7 @@ final class AppState {
             }
 
             await MainActor.run { [self] in
+                guard self.store === engine.store else { return }
                 self.matchesInChat = matches
             }
         }

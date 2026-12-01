@@ -104,9 +104,21 @@ final class SQLiteDatabase {
     }
 
     /// Attach an external database read-only
+    /// Falls back to `immutable=1` when a plain read-only open fails (e.g. a backup on a
+    /// read-only volume, or a WAL-mode copy whose -shm file can't be created).
     func attachReadOnly(path: String, as name: String) throws {
-        let uri = "file:\(path)?mode=ro"
-        try execute("ATTACH DATABASE '\(uri)' AS \(name)")
+        let escaped = path
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "?", with: "%3F")
+            .replacingOccurrences(of: "#", with: "%23")
+        try execute("ATTACH DATABASE ? AS \(name)", params: ["file:\(escaped)?mode=ro"])
+        do {
+            _ = try queryScalar("SELECT count(*) FROM \(name).sqlite_master")
+        } catch {
+            try? execute("DETACH DATABASE \(name)")
+            try execute("ATTACH DATABASE ? AS \(name)", params: ["file:\(escaped)?mode=ro&immutable=1"])
+            _ = try queryScalar("SELECT count(*) FROM \(name).sqlite_master")
+        }
     }
 
     // MARK: - Private

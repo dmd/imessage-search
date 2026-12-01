@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State var state = AppState()
+    @Bindable var state: AppState
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
@@ -17,7 +17,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             case .permissionDenied:
-                PermissionsView()
+                PermissionsView(onOpenBackup: { state.openDatabasePanel() })
 
             case .error(let msg):
                 VStack(spacing: 12) {
@@ -30,6 +30,13 @@ struct ContentView: View {
                     Text(msg)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                    HStack {
+                        Button("Open Another Database...") { state.openDatabasePanel() }
+                        if !state.source.isLive {
+                            Button("Use Live Messages") { state.useLiveMessages() }
+                        }
+                    }
+                    .padding(.top, 8)
                 }
                 .padding(40)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -79,7 +86,17 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
-        .onAppear { state.load() }
+        .onAppear { state.initialLoad() }
+        .sheet(isPresented: $state.showBackupSheet, onDismiss: { state.backup.reset() }) {
+            BackupSheet(
+                controller: state.backup,
+                onOpenBackup: { url in
+                    state.showBackupSheet = false
+                    state.openDatabase(at: url)
+                },
+                onClose: { state.showBackupSheet = false }
+            )
+        }
         .onAppear {
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 if event.modifierFlags.contains(.command) && event.characters == "f" {
@@ -89,6 +106,31 @@ struct ContentView: View {
                 return event
             }
         }
+    }
+
+    /// Shows which database is being searched; lets you switch to a backup or back to live.
+    private var sourceMenu: some View {
+        Menu {
+            Button("Open Database...") { state.openDatabasePanel() }
+            Button("Use Live Messages") { state.useLiveMessages() }
+                .disabled(state.source.isLive)
+            if case .backup(let url) = state.source {
+                Divider()
+                Button("Show Backup in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            }
+        } label: {
+            Label(state.source.label,
+                  systemImage: state.source.isLive ? "message" : "externaldrive")
+                .font(.system(size: 11))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .foregroundStyle(state.source.isLive ? Color.secondary : Color.orange)
+        .help(state.source.isLive
+              ? "Searching your live Messages database"
+              : "Searching backup: \(state.source.dbURL.path)")
     }
 
     private var searchBar: some View {
@@ -106,12 +148,7 @@ struct ContentView: View {
                 if !state.searchQuery.isEmpty {
                     Button(action: {
                         state.searchQuery = ""
-                        state.chatMatches = []
-                        state.selectedChat = nil
-                        state.matchesInChat = []
-                        state.selectedMatch = nil
-                        state.conversationMessages = []
-                        state.totalMatchCount = 0
+                        state.clearResults()
                     }) {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.tertiary)
@@ -176,6 +213,17 @@ struct ContentView: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
+
+            Divider().frame(height: 14)
+
+            sourceMenu
+
+            Button(action: { state.showBackupSheet = true }) {
+                Label("Back Up", systemImage: "externaldrive.badge.plus")
+                    .font(.system(size: 11))
+            }
+            .controlSize(.small)
+            .help("Back up Messages to an external drive or other folder")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

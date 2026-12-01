@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct PermissionsView: View {
+    var onOpenBackup: () -> Void = {}
+
     var body: some View {
         VStack(spacing: 20) {
             Image(systemName: "lock.shield")
@@ -38,6 +40,9 @@ struct PermissionsView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
             .frame(maxWidth: 400)
+
+            Button("Or open a backed-up database...") { onOpenBackup() }
+                .buttonStyle(.link)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
