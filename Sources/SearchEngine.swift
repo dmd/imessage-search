@@ -254,7 +254,13 @@ struct SearchEngine {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return rows.compactMap { row in
             let rawPath = (row["filename"] as? String) ?? ""
-            let fullPath = rawPath.replacingOccurrences(of: "~", with: home)
+            var fullPath = rawPath.hasPrefix("~") ? home + rawPath.dropFirst() : rawPath
+            // Backups: look for the file under the backup folder first
+            if let base = store.attachmentsBase,
+               let r = rawPath.range(of: "Library/Messages/") {
+                let candidate = base.appendingPathComponent(String(rawPath[r.upperBound...])).path
+                if FileManager.default.fileExists(atPath: candidate) { fullPath = candidate }
+            }
             let transferName = (row["transfer_name"] as? String) ?? URL(fileURLWithPath: fullPath).lastPathComponent
             // Skip plugin payload attachments
             if transferName.hasSuffix(".pluginPayloadAttachment") { return nil }

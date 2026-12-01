@@ -1,6 +1,17 @@
 import Foundation
 import SQLite3
 
+enum MessageStoreError: Error, LocalizedError {
+    case notMessagesDatabase(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notMessagesDatabase(let path):
+            return "\(path) doesn't look like an iMessage database (no message table)."
+        }
+    }
+}
+
 final class MessageStore {
     let db: SQLiteDatabase
     let contacts: ContactResolver
@@ -16,12 +27,22 @@ final class MessageStore {
     static let perPage = 50
     static let contextSize = 5
 
-    init(chatDBPath: String, contacts: ContactResolver) throws {
+    /// For backups: the folder that holds the copied chat.db (and Attachments/).
+    /// Attachment paths recorded as ~/Library/Messages/... are remapped under it.
+    let attachmentsBase: URL?
+
+    init(chatDBPath: String, contacts: ContactResolver, attachmentsBase: URL? = nil) throws {
         self.db = try SQLiteDatabase(inMemory: true)
         self.contacts = contacts
+        self.attachmentsBase = attachmentsBase
 
         // Attach chat.db read-only
-        try db.attachReadOnly(path: chatDBPath, as: "chatdb")
+        do {
+            try db.attachReadOnly(path: chatDBPath, as: "chatdb")
+            _ = try db.queryScalar("SELECT count(*) FROM chatdb.message LIMIT 1")
+        } catch {
+            throw MessageStoreError.notMessagesDatabase(chatDBPath)
+        }
 
         // Register REGEXP function
         registerRegexp()

@@ -36,3 +36,5 @@ This builds the Swift package and creates `dist/iMessage Search.app`.
 - Regex search (probably? idk I barely tested that bit)
 - Inline image attachment previews
 - Group chat support with resolved contact names
+- **Back up Messages** (toolbar "Back Up" button or File > Back Up Messages…, ⇧⌘B): copies `~/Library/Messages` into a new dated folder on an external drive or anywhere you choose. `chat.db` is saved as a consistent single-file snapshot, even while Messages is running. Attachments are optional.
+- **Search backups** (File > Open Database…, ⌘O, or the source menu in the toolbar): open a backup folder or any copied `chat.db`. Attachments are loaded from the backup's `Attachments` folder when they're there. Use File > Use Live Messages (⇧⌘L) to switch back.
